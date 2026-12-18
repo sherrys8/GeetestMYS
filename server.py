@@ -10,15 +10,27 @@ import re
 import json
 import execjs
 import random
+import uuid
 
 app = Flask(__name__)
 
-# 使用会话对象
-sessionGet = requests.Session()
-sessionGet.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "cookie": "",
-})
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+# 米游签「自定义接口」渠道的可对接配置
+API_KEYS = {k.strip() for k in os.environ.get("GEETEST_API_KEYS", "").split(",") if k.strip()}
+# 同一个 challenge 内最多求解几次；超过就返回失败，由调用方更换新验证码
+MAX_ATTEMPTS = max(int(os.environ.get("GEETEST_MAX_ATTEMPTS", "2")), 1)
+
+
+def new_http_session():
+    """每次求解独立一个会话，避免极验上下文跨请求互相污染。"""
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": USER_AGENT, "cookie": ""})
+    return sess
+
 
 # 加载onnx模型
 start = time.time()
@@ -28,7 +40,6 @@ session = ort.InferenceSession(model_path)
 input_name = session.get_inputs()[0].name
 print("加载模型，耗时:", time.time() - start)
 
-badtime = 0
 
 def convert_png_to_jpg(png_bytes: bytes) -> bytes:
     """在内存中将 PNG 字节流转换为 JPG 格式的字节流（处理透明背景）"""
@@ -66,30 +77,41 @@ def crop_image(image_bytes, coordinates):
 
 @app.errorhandler(Exception)
 def handle_exception(e):
-    # 返回错误码201和错误信息
-    return jsonify({"error": str(e)}), 201
+    # 50000 是米游签侧「间隔 1 秒后重试」的错误码，用来兜住瞬时异常
+    return jsonify({"code": 50000, "message": str(e)[:200], "data": None}), 500
+
+
+@app.route('/healthz', methods=['GET'])
+def healthz():
+    return jsonify({"code": 0, "message": "ok"})
+
+
+def solve_failed(code: int, message: str, request_id: str, status: int = 200):
+    return jsonify({"code": code, "message": message, "request_id": request_id, "data": None}), status
+
 
 @app.route('/nine', methods=['GET'])
 def nine():
-    global badtime
-    gt = request.args.get('gt')
-    challenge = request.args.get('challenge')
-    badtime = 0
-    validate = Geetest(gt, challenge)
+    request_id = uuid.uuid4().hex[:16]
+    if API_KEYS and request.headers.get("X-API-Key") not in API_KEYS:
+        return solve_failed(40101, "invalid api key", request_id, 401)
 
-    # 构造响应数据
-    res = {
-        "gt": gt,
-        "challenge": challenge,
-        "validate": validate
-    }
-    
-    response_data = {
-        "msg": "",
-        "data": res
-    }
-    
-    return jsonify(response_data)
+    gt = (request.args.get('gt') or "").strip()
+    challenge = (request.args.get('challenge') or "").strip()
+    if not gt or not challenge:
+        return solve_failed(40001, "缺少 gt 或 challenge", request_id, 400)
+
+    validate = Geetest(gt, challenge, state={"attempts": 0}, sess=new_http_session())
+    if not validate:
+        # 不可重试的错误码：让米游签直接换一张新验证码，而不是在旧 challenge 上空转
+        return solve_failed(40301, f"求解失败（已尝试 {MAX_ATTEMPTS} 次）", request_id)
+
+    return jsonify({
+        "code": 0,
+        "message": "ok",
+        "request_id": request_id,
+        "data": {"gt": gt, "challenge": challenge, "validate": validate},
+    })
 
 def process_image_from_url(image_url):
     """从网络下载验证码大图，在内存中完成无黑边拼接和图标裁剪，返回相应的字节流"""
@@ -193,12 +215,12 @@ def predict_onnx(icon_image, bg_image):
     print(f"识别完成 {result}，耗时: {time.time() - start_time:.4f}s")
     return result
 
-def Geetest(gt, challenge, c = [], s = "", isRe = False):
+def Geetest(gt, challenge, c = None, s = "", isRe = False, *, sess, state):
     data = {}
     if isRe:
         ts = int(time.time() * 1000)
         url = f"https://api.geevisit.com/refresh.php?gt={gt}&challenge={challenge}&lang=zh-cn&type=click&callback=geetest_{ts}"
-        res = sessionGet.get(url)
+        res = sess.get(url)
         match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
         json_str = match.group(1)
         data = json.loads(json_str)
@@ -206,7 +228,7 @@ def Geetest(gt, challenge, c = [], s = "", isRe = False):
     else:
         ts = int(time.time() * 1000)
         url = f"https://api.geetest.com/get.php?gt={gt}&challenge={challenge}&lang=zh-cn&pt=0&client_type=web&callback=geetest_{ts}"
-        res = sessionGet.get(url)
+        res = sess.get(url)
         match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
         json_str = match.group(1)
         data = json.loads(json_str)
@@ -214,7 +236,7 @@ def Geetest(gt, challenge, c = [], s = "", isRe = False):
 
         ts = int(time.time() * 1000)
         url = f"https://api.geevisit.com/ajax.php?gt={gt}&challenge={challenge}&lang=zh-cn&pt=0&client_type=web&callback=geetest_{ts}"
-        res = sessionGet.get(url)
+        res = sess.get(url)
         match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
         json_str = match.group(1)
         data = json.loads(json_str)
@@ -222,7 +244,7 @@ def Geetest(gt, challenge, c = [], s = "", isRe = False):
 
         ts = int(time.time() * 1000)
         url = f"https://api.geevisit.com/get.php?is_next=true&type=click&gt={gt}&challenge={challenge}&lang=zh-cn&https=false&protocol=https://&offline=false&product=embed&api_server=api.geetest.com&isPC=true&autoReset=true&width=100%25&callback=geetest_{ts}"
-        res = sessionGet.get(url)
+        res = sess.get(url)
         match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
         json_str = match.group(1)
         data = json.loads(json_str)
@@ -239,10 +261,9 @@ def Geetest(gt, challenge, c = [], s = "", isRe = False):
     
     if poses == "":
         poses = "1_1"
-    return do_verify(poses, pic, gt, challenge, c, s)
+    return do_verify(poses, pic, gt, challenge, c, s, sess=sess, state=state)
 
-def do_verify(codes, pic, gt, challenge, c, s):
-    global badtime
+def do_verify(codes, pic, gt, challenge, c, s, *, sess, state):
     stringCodes = codes
     print(
         f'处理后坐标: {stringCodes}',
@@ -265,7 +286,7 @@ def do_verify(codes, pic, gt, challenge, c, s):
     time.sleep(2)
     ts = int(time.time() * 1000)
     url = f"https://api.geevisit.com/ajax.php?gt={gt}&challenge={challenge}&lang=zh-cn&pt=0&client_type=web&w={w}&callback=geetest_{ts}"
-    res = sessionGet.get(url)
+    res = sess.get(url)
     match = re.search(r'geetest_\d+\((.*)\)', res.text, re.DOTALL)
     json_str = match.group(1)
     data = json.loads(json_str)
@@ -273,14 +294,15 @@ def do_verify(codes, pic, gt, challenge, c, s):
 
     time.sleep(random.randint(1, 3))
     if data["data"]["result"] != "fail":
-        validate = data["data"]["validate"]
-        return validate
-    else:
-        badtime += 1
-        if badtime < 10:
-            return Geetest(gt, challenge, c, s, True)
-        else:
-            return ""
+        return data["data"]["validate"]
+    state["attempts"] += 1
+    if state["attempts"] >= MAX_ATTEMPTS:
+        return ""
+    return Geetest(gt, challenge, c, s, True, sess=sess, state=state)
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=8001)
+    app.run(
+        host=os.environ.get("GEETEST_HOST", "127.0.0.1"),
+        port=int(os.environ.get("GEETEST_PORT", "8001")),
+        threaded=True,
+    )

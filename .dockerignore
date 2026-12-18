@@ -1,0 +1,11 @@
+.git/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.idea/
+.vscode/
+*.patch
+README.md
+docker/
